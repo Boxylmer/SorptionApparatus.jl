@@ -1,9 +1,15 @@
-using Revise
 using SorptionApparatus
 using MembraneBase
 using Test
 using Setfield
 using Measurements
+import XLSX
+
+mkpath(joinpath(@__DIR__, "template_results"))
+
+@testset "Analysis templates" begin
+    include("analysis_templates.jl")
+end
 
 @testset "SorptionApparatus.jl" begin
     # Vapor Sorption Apparatus
@@ -44,6 +50,11 @@ using Measurements
         joinpath(@__DIR__, "template_results", "H2O 5% Crown Ether 25C.xlsx"),
         overwrite=true, verbose=true
     )
+    # the transport summary covers every step, and has diffusivities where there are transients
+    summary = XLSX.readxlsx(joinpath(@__DIR__, "template_results", "H2O 5% Crown Ether 25C.xlsx"))["Transport Summary"]
+    headers = [summary[5, col] for col in 1:20]
+    diffusivities = [summary[5 + step, findfirst(isequal("D (cm2/s)"), headers)] for step in 1:vapor_system_2.setup.num_steps]
+    @test count(d -> d isa Number, diffusivities) == vapor_system_2.transient_system.setup.num_steps < vapor_system_2.setup.num_steps
 
     # Gas Sorption Apparatus
     generated_gas_template_path = joinpath(@__DIR__, "template_results", "generated gas template (empty).xlsx")

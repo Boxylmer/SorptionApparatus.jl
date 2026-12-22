@@ -36,106 +36,46 @@ end
 
 TransientSorptionSetup(path::String; kwargs...) = readtemplate(TransientSorptionApparatus(), path; kwargs...)
 
-function TransientSorptionSystem(tss::TransientSorptionSetup; verbose=false)
-    fickian_models = Vector{FickianSorptionModel}()
-    bh_models = Vector{BerensHopfenbergSorptionModel}()
-    mbh_models = Vector{ModifiedBerensHopfenbergSorptionModel}()
-    resampled_steps = Vector{TransientStepData}()
+const TRANSIENT_MODELS = (FickianSorption(), BerensHopfenbergSorption(), ModifiedBerensHopfenbergSorption())
 
-    fickian_step_predictions = Vector{Vector{Number}}()
-    bh_step_predictions = Vector{Vector{Number}}()
-    mbh_step_predictions = Vector{Vector{Number}}()
-
-    fickian_fit_errors = Vector{Number}()
-    bh_fit_errors = Vector{Number}()
-    mbh_fit_errors = Vector{Number}()
-
-    fickian_diffusivities = Vector{Any}()
-    bh_diffusivities = Vector{Any}()
-    mbh_diffusivities = Vector{Any}()
-    semi_thickness_cm = tss.semi_thickness
-    if verbose
-        n = length(tss.step_data) * 4
-        p = Progress(n, dt=0.5,
-        barglyphs=BarGlyphs('|','█', ['▁' ,'▂' ,'▃' ,'▄' ,'▅' ,'▆', '▇'],' ','|',),
-        barlen=10)
-    end
-    for step_data in tss.step_data
-        push!(
-            fickian_models, 
-            fit_transient_sorption_model(
-                step_data, FickianSorption(); interpolation_method=tss.interpolation_method, interpolation_datapoints=tss.interpolation_count,
-                uncertainty_method=:Bootstrap)
-        )
-        if verbose; next!(p); end
-        push!(
-            bh_models,
-            fit_transient_sorption_model(
-                step_data, BerensHopfenbergSorption(); interpolation_method=tss.interpolation_method, interpolation_datapoints=tss.interpolation_count,
-                uncertainty_method=:Bootstrap, num_uncertainty_resamples=tss.resampling_count)
-        )
-        if verbose; next!(p); end
-        push!(
-            mbh_models,
-            fit_transient_sorption_model(
-                step_data, ModifiedBerensHopfenbergSorption(); interpolation_method=tss.interpolation_method, interpolation_datapoints=tss.interpolation_count,
-                uncertainty_method=:Bootstrap)
-        )
-        if verbose; next!(p); end
-        push!(
-            resampled_steps,
-            resample(step_data, tss.interpolation_count, tss.interpolation_method)
-        )
-        push!(
-            fickian_step_predictions,
-            predict_sorption(fickian_models[end], step_data.time)
-        )
-        push!(
-            bh_step_predictions,
-            predict_sorption(bh_models[end], step_data.time)
-        )
-        push!(
-            mbh_step_predictions,
-            predict_sorption(mbh_models[end], step_data.time)
-        )
-        push!(
-            fickian_fit_errors,
-            rss(fickian_models[end], step_data)
-        )
-        push!(
-            bh_fit_errors,
-            rss(bh_models[end], step_data)
-        )
-        push!(
-            mbh_fit_errors,
-            rss(mbh_models[end], step_data)
-        )
-        push!(
-            fickian_diffusivities, 
-            get_diffusivity(fickian_models[end], semi_thickness_cm)
-        )
-        push!(
-            bh_diffusivities, 
-            get_diffusivity(bh_models[end], semi_thickness_cm)
-        )
-        push!(
-            mbh_diffusivities, 
-            get_diffusivity(mbh_models[end], semi_thickness_cm)
-        )
-        if verbose; next!(p); end
-    end
-
-    semi_thickess = tss.semi_thickness
-    # construct the system struct
-    system = TransientSorptionSystem(
-        tss, fickian_models, bh_models, mbh_models, resampled_steps, 
-        fickian_step_predictions, bh_step_predictions, mbh_step_predictions,
-        fickian_fit_errors, bh_fit_errors, mbh_fit_errors,
-        fickian_diffusivities, bh_diffusivities, mbh_diffusivities, 
-        semi_thickess
+"Fit every transient model to a single step."
+function fit_transient_step(tss::TransientSorptionSetup, step_data::TransientStepData)
+    models = [
+        fit_transient_sorption_model(
+            step_data, model; interpolation_method=tss.interpolation_method, interpolation_datapoints=tss.interpolation_count,
+            uncertainty_method=:Bootstrap, num_uncertainty_resamples=tss.resampling_count)
+        for model in TRANSIENT_MODELS
+    ]
+    return (;
+        models,
+        predictions = [predict_sorption(model, step_data.time) for model in models],
+        errors = [rss(model, step_data) for model in models],
+        diffusivities = [get_diffusivity(model, tss.semi_thickness) for model in models],
+        resampled = isnothing(tss.interpolation_method) ? step_data : resample(step_data, tss.interpolation_count, tss.interpolation_method)
     )
-    return system
+end
 
+function TransientSorptionSystem(tss::TransientSorptionSetup; verbose=false)
+    progress = Progress(length(tss.step_data); dt=0.5, enabled=verbose)
+    # steps are independent, so fit them in parallel (start Julia with multiple threads to benefit)
+    tasks = map(tss.step_data) do step_data
+        Threads.@spawn begin
+            fit = fit_transient_step(tss, step_data)
+            next!(progress)
+            fit
+        end
+    end
+    fits = fetch.(tasks)
+    per_model(property) = [[getproperty(fit, property)[i] for fit in fits] for i in eachindex(TRANSIENT_MODELS)]
+    fickian_models, bh_models, mbh_models = per_model(:models)
+
+    return TransientSorptionSystem(
+        tss, 
+        Vector{FickianSorptionModel}(fickian_models), Vector{BerensHopfenbergSorptionModel}(bh_models), Vector{ModifiedBerensHopfenbergSorptionModel}(mbh_models), 
+        Vector{TransientStepData}([fit.resampled for fit in fits]),
+        per_model(:predictions)..., per_model(:errors)..., Vector{Any}.(per_model(:diffusivities))...,
+        tss.semi_thickness
+    )
 end
 
 module TSAHelper
@@ -303,7 +243,8 @@ function readtemplate(::TransientSorptionApparatus, xf::XLSX.XLSXFile; sheet_nam
     sheet = xf[sheet_name]
     
     num_steps = sheet[TSAHelper.num_steps_value] 
-    semi_thickness = sheet[TSAHelper.semi_thickness_value] ± (ismissing(sheet[TSAHelper.semi_thickness_error]) ? 0 : sheet[TSAHelper.semi_thickness_error])
+    semi_thickness_value, semi_thickness_error = sheet[TSAHelper.semi_thickness_value], sheet[TSAHelper.semi_thickness_error]
+    semi_thickness = TT.is_blank(semi_thickness_value) ? missing : semi_thickness_value ± (TT.is_blank(semi_thickness_error) ? 0 : semi_thickness_error)
     _interpolation_method = sheet[TSAHelper.interpolation_method_value]
     resampling_count = sheet[TSAHelper.resampling_count_value]
 
@@ -335,27 +276,13 @@ function readtemplate(::TransientSorptionApparatus, xf::XLSX.XLSXFile; sheet_nam
         time_colidx = start_col + TSAHelper.relative_input_time_col
         sorption_colidx = start_col + TSAHelper.relative_input_dimless_sorption_col
 
-        # Works with XLSX 1.8.0+, but 1.8+ causes weird write errors
-
-        time_vector = Float64.(XLSX.gettable(
-            sheet, XLSX.ColumnRange(time_colidx, time_colidx); 
-            first_row=start_row + TSAHelper.relative_data_row_start, infer_eltypes=false
-            ).data[1])  
-       
-        dimensionless_sorption_or_pressure_vector = Float64.(XLSX.gettable(
-            sheet, XLSX.ColumnRange(sorption_colidx, sorption_colidx); 
-            first_row=start_row + TSAHelper.relative_data_row_start, infer_eltypes=false
-            ).data[1]) 
-
-        # time_vector = convert(Array{Float64}, XLSX.gettable(
-        #     sheet, XLSX.ColumnRange(time_colidx, time_colidx); 
-        #     first_row=start_row + TSAHelper.relative_data_row_start, infer_eltypes=false
-        #     )[1][1])
-
-        # dimensionless_sorption_or_pressure_vector = convert(Array{Float64},XLSX.gettable(
-        #     sheet, XLSX.ColumnRange(sorption_colidx, sorption_colidx); first_row=start_row + TSAHelper.relative_data_row_start, infer_eltypes=false
-        #     )[1][1])
-
+        first_data_row = start_row + TSAHelper.relative_data_row_start + 1
+        time_vector = TT.read_numeric_column(sheet, time_colidx, first_data_row)
+        dimensionless_sorption_or_pressure_vector = TT.read_numeric_column(sheet, sorption_colidx, first_data_row)
+        if isempty(time_vector) && isempty(dimensionless_sorption_or_pressure_vector) break end  # the remaining steps were not filled in
+        if length(time_vector) != length(dimensionless_sorption_or_pressure_vector)
+            throw(ArgumentError("Transient step $step_idx has $(length(time_vector)) times but $(length(dimensionless_sorption_or_pressure_vector)) sorption values."))
+        end
 
         if is_in_transient_pressure_mode
             pressure_vector = dimensionless_sorption_or_pressure_vector
@@ -368,7 +295,7 @@ function readtemplate(::TransientSorptionApparatus, xf::XLSX.XLSXFile; sheet_nam
         transient_data = TransientStepData(time_vector, sorption_vector)
         push!(transient_step_vector, transient_data)
     end
-    setup = TransientSorptionSetup(transient_step_vector, semi_thickness, num_steps, interpolation_method, interpolation_count, resampling_count)
+    setup = TransientSorptionSetup(transient_step_vector, semi_thickness, length(transient_step_vector), interpolation_method, interpolation_count, resampling_count)
     return setup
 end
 
@@ -440,6 +367,9 @@ end
 function processtemplate(::TransientSorptionApparatus, template_path::String, results_path::Union{String, Nothing}; 
     sheet_name=TSAHelper.default_sheet_name, overwrite=false, verbose=false)  # read a template and write it out with options
     # load and calculate the system
+    if readtemplate(TransientSorptionApparatus(), template_path; sheet_name).num_steps == 0
+        throw(ArgumentError("No transient sorption data was found in \"$sheet_name\"."))
+    end
     system = TransientSorptionSystem(template_path; verbose)
     if isnothing(results_path) return system end
     # copy the template (this is the only time we will not force by default)
