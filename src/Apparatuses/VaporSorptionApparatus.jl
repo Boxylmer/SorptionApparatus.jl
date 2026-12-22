@@ -23,7 +23,11 @@ struct VaporSorptionSetup{T, CCIP, CCFP, SCFP, CCV, SCV, PMW, AA, AB, AC, PD, PM
 
     transient_sorption_setup::TSS
     penetrant_liquid_phase_molar_volume::PLQMVT
+
+    alpha_method::String        # which thermodynamic factor is used for the mobility
+    diffusivity_model::String   # which transient model's diffusivity is used for the mobility
 end
+VaporSorptionSetup(args::Vararg{Any, 18}) = VaporSorptionSetup(args..., FINITE_DIFFERENCE, first(DIFFUSIVITY_MODELS))
 
 VaporSorptionSetup(path::AbstractString; kwargs...) = readtemplate(VaporSorptionApparatus(), path; kwargs...)
 
@@ -37,7 +41,7 @@ struct VaporSorptionSystem{VSS, MSAS, ISO, VP, A, TFT, TSS}
     transient_system::TSS
 end # end VaporSorptionSystem
 
-function VaporSorptionSystem(template_filepath::AbstractString; verbose=false, skip_transients=skip_transients)
+function VaporSorptionSystem(template_filepath::AbstractString; verbose=false, skip_transients=false)
     vss = VaporSorptionSetup(template_filepath; skip_transients=skip_transients)
     return VaporSorptionSystem(vss; verbose=verbose)
 end
@@ -119,7 +123,19 @@ function VaporSorptionSystem(vss::VaporSorptionSetup; verbose=false)
     return system
 end
 
+"Diffusivities (cm2/s) from the transient model chosen in the template. Empty if there are no transients."
+function diffusivities(system::VaporSorptionSystem)
+    transients = system.transient_system
+    if isnothing(transients) return [] end
+    by_model = (transients.fickian_diffusivities, transients.bh_diffusivities, transients.mbh_diffusivities)
+    return by_model[findfirst(==(system.setup.diffusivity_model), DIFFUSIVITY_MODELS)]
+end
+
 module VSAHelper
+    using ..TemplateTools: Field
+    import ..TemplateTools as TT
+    import ..ALPHA_METHODS, ..DIFFUSIVITY_MODELS
+
     ###### define templating system ######
     # inputs
     const default_sheet_title = "Vapor Sorption Input"
@@ -159,6 +175,13 @@ module VSAHelper
         # zimm-lundberg
     const zimm_lundberg_header, zim_lundberg_dummy_val, zim_lundberg_dummy_err = "L2", "M2", "N2"
     const liq_phase_mol_vol_header, liq_phase_mol_vol_val, liq_phase_mol_vol_err = "L3", "M3", "N3"
+        # transport summary settings, found by label so older templates without them use the defaults
+    const transport_fields = [
+        Field(:alpha_method, "Thermodynamic factor method"; default=first(ALPHA_METHODS), options=ALPHA_METHODS, note="Which α is used for L = D / α."),
+        Field(:diffusivity_model, "Diffusivity model"; default=first(DIFFUSIVITY_MODELS), options=DIFFUSIVITY_MODELS, note="Which D is used for L = D / α."),
+    ]
+    const transport_fields_row, optional_analyses_col = 3, 12  # the first setting is one row below
+
 
 
     # results output
@@ -203,6 +226,14 @@ module VSAHelper
         sheet[VSAHelper.gab_k_header], sheet[VSAHelper.gab_k_val], sheet[VSAHelper.gab_k_err], sheet[VSAHelper.gab_k_units] = "GAB (k)", "calculated", "calculated", "Unitless"
         sheet[VSAHelper.gab_a_header], sheet[VSAHelper.gab_a_val], sheet[VSAHelper.gab_a_err], sheet[VSAHelper.gab_a_units] = "GAB (a)", "calculated", "calculated", "Unitless"
 
+    end
+
+    "Write fitted parameters, or mark them as failed when `parameters` is `nothing`."
+    function _write_fit(sheet, value_cells, error_cells, parameters)
+        for (i, (value_cell, error_cell)) in enumerate(zip(value_cells, error_cells))
+            sheet[value_cell] = isnothing(parameters) ? "fit failed" : TT.cell_value(parameters[i])
+            sheet[error_cell] = isnothing(parameters) ? "n/a" : TT.cell_error(parameters[i])
+        end
     end
 
     # Error analysis locations and data
@@ -354,6 +385,7 @@ function generatetemplate(::VaporSorptionApparatus, filepath = VSAHelper.default
         sheet[VSAHelper.zim_lundberg_dummy_val] = "---"
         sheet[VSAHelper.zim_lundberg_dummy_err] = "---"
         sheet[VSAHelper.liq_phase_mol_vol_header] = "Penetrant Liquid Phase Molar Volume (cm3/mol)"
+        TT.write_fields!(sheet, VSAHelper.transport_fields; row=VSAHelper.transport_fields_row, col=VSAHelper.optional_analyses_col, header=false)
 
         # add step values
         sheet[VSAHelper.step_start, dim=1] = collect(1:7)
@@ -443,10 +475,13 @@ function readtemplate(::VaporSorptionApparatus, path::String; skip_transients=fa
         pen_liq_phase_mol_vol = sheet[VSAHelper.liq_phase_mol_vol_val] ± (ismissing(sheet[VSAHelper.liq_phase_mol_vol_err]) ? 0 : sheet[VSAHelper.liq_phase_mol_vol_err])
     end
     
+    transport_settings = TT.read_fields(sheet, VSAHelper.transport_fields; col=VSAHelper.optional_analyses_col)
+
     setup = VaporSorptionSetup(
         _t, _initial_system_pressures, _final_system_pressures, _final_charge_pressures, _vc, _vs, _mw,
         _antoine_a, _antoine_b, _antoine_c, _pol_dens, _pol_mass, _polymer_name, _nsteps, _nbeads, _vbead, 
-        transient_sorption_setup, pen_liq_phase_mol_vol
+        transient_sorption_setup, pen_liq_phase_mol_vol, 
+        transport_settings[:alpha_method], transport_settings[:diffusivity_model]
         )
     return setup
 end
@@ -456,6 +491,7 @@ function processtemplate(::VaporSorptionApparatus, template_path::String, result
     system = VaporSorptionSystem(template_path; verbose=verbose, skip_transients=skip_transients)
     if isnothing(results_path) return system end 
     isotherm = system.isotherm
+    issues = String[]
 
     # copy the template (this is the only time we will not force by default)
     if template_path == results_path
@@ -481,27 +517,39 @@ function processtemplate(::VaporSorptionApparatus, template_path::String, result
         sheet[VSAHelper.act_result_start, dim=1] = [a.val for a in system.activities]
         sheet[VSAHelper.act_result_err_start, dim=1] = [a.err for a in system.activities]
 
+        mass_fractions = penetrant_mass_fractions(isotherm; component=1)
+        sheet[VSAHelper.mass_frac_result_start, dim=1] = [w.val for w in mass_fractions]
+        sheet[VSAHelper.mass_frac_result_err_start, dim=1] = [w.err for w in mass_fractions]
+
         sheet[VSAHelper.vapor_pressure], sheet[VSAHelper.vapor_pressure_err] = system.vapor_pressure.val, system.vapor_pressure.err
         
         # dual mode
-        dmmodel = fit_model(DualMode(), isotherm; uncertainty_method=:JackKnife)
-        sheet[VSAHelper.dual_mode_ch_val], sheet[VSAHelper.dual_mode_ch_err] = dmmodel.ch.val, dmmodel.ch.err
-        sheet[VSAHelper.dual_mode_b_val], sheet[VSAHelper.dual_mode_b_err] = dmmodel.b.val, dmmodel.b.err
-        sheet[VSAHelper.dual_mode_kd_val], sheet[VSAHelper.dual_mode_kd_err] = dmmodel.kd.val, dmmodel.kd.err
-        
-        dmpredictions = predict_concentration(dmmodel, partial_pressures(isotherm, component=1))
-        sheet[VSAHelper.dual_mode_predictions_start, dim=1] = [dm.val for dm in dmpredictions]
-        sheet[VSAHelper.dual_mode_predictions_err_start, dim=1] = [dm.err for dm in dmpredictions]
+        dmmodel = TT.attempt("Dual Mode", issues) do
+            fit_model(DualMode(), isotherm; uncertainty_method=:JackKnife)
+        end
+        VSAHelper._write_fit(sheet, 
+            [VSAHelper.dual_mode_ch_val, VSAHelper.dual_mode_b_val, VSAHelper.dual_mode_kd_val], 
+            [VSAHelper.dual_mode_ch_err, VSAHelper.dual_mode_b_err, VSAHelper.dual_mode_kd_err],
+            isnothing(dmmodel) ? nothing : [dmmodel.ch, dmmodel.b, dmmodel.kd])
+        if !isnothing(dmmodel)
+            dmpredictions = predict_concentration(dmmodel, partial_pressures(isotherm, component=1))
+            sheet[VSAHelper.dual_mode_predictions_start, dim=1] = [dm.val for dm in dmpredictions]
+            sheet[VSAHelper.dual_mode_predictions_err_start, dim=1] = [dm.err for dm in dmpredictions]
+        end
 
         # GAB
-        gmmodel = fit_gab_model(system.activities, concentration(isotherm, component=1); uncertainty_method=:JackKnife)
-        sheet[VSAHelper.gab_cp_val], sheet[VSAHelper.gab_cp_err] = gmmodel.cp.val, gmmodel.cp.err
-        sheet[VSAHelper.gab_k_val], sheet[VSAHelper.gab_k_err] = gmmodel.k.val, gmmodel.k.err
-        sheet[VSAHelper.gab_a_val], sheet[VSAHelper.gab_a_err] = gmmodel.a.val, gmmodel.a.err
-
-        gmpredictions = a_predict_concentration(gmmodel, system.activities)
-        sheet[VSAHelper.gab_predictions_start, dim=1] = [gm.val for gm in gmpredictions]
-        sheet[VSAHelper.gab_predictions_err_start, dim=1] = [gm.err for gm in gmpredictions]
+        gmmodel = TT.attempt("GAB", issues) do
+            fit_gab_model(system.activities, concentration(isotherm, component=1); uncertainty_method=:JackKnife)
+        end
+        VSAHelper._write_fit(sheet, 
+            [VSAHelper.gab_cp_val, VSAHelper.gab_k_val, VSAHelper.gab_a_val], 
+            [VSAHelper.gab_cp_err, VSAHelper.gab_k_err, VSAHelper.gab_a_err],
+            isnothing(gmmodel) ? nothing : [gmmodel.cp, gmmodel.k, gmmodel.a])
+        if !isnothing(gmmodel)
+            gmpredictions = a_predict_concentration(gmmodel, system.activities)
+            sheet[VSAHelper.gab_predictions_start, dim=1] = [gm.val for gm in gmpredictions]
+            sheet[VSAHelper.gab_predictions_err_start, dim=1] = [gm.err for gm in gmpredictions]
+        end
 
         # α factor
 
@@ -518,17 +566,24 @@ function processtemplate(::VaporSorptionApparatus, template_path::String, result
                 system.transient_system, 
                 xf[TSAHelper.default_sheet_name] 
             )
-            if system.setup.num_steps == system.transient_system.setup.num_steps
+            # needs a diffusivity for every step. (The transport summary below also handles fewer)
+            if system.setup.num_steps == system.transient_system.setup.num_steps && !ismissing(system.transient_system.semi_thickness_cm)
                 write_kinetic_analysis(xf, isotherm, system.transient_system)
             end
         end
 
+        transport = TT.attempt("Transport summary", issues) do
+            TransportAnalysis(isotherm, gmmodel; diffusivities=diffusivities(system),
+                penetrant_molar_volume=system.setup.penetrant_liquid_phase_molar_volume, alpha_method=system.setup.alpha_method)
+        end
+        if !isnothing(transport) write_analysis(transport, xf) end
+
         # deal with zimm-lundberg
-        if !ismissing(system.setup.penetrant_liquid_phase_molar_volume)
+        if !ismissing(system.setup.penetrant_liquid_phase_molar_volume) && !isnothing(gmmodel)
             zimm_lundberg_analysis = ZimmLundbergAnalysis(gmmodel, system.activities, system.setup.penetrant_liquid_phase_molar_volume)
             write_analysis(zimm_lundberg_analysis, xf)
         end
-
+        TT.write_issues!(xf, issues)
     end
     # XLSX.closefile(xf)
     return system
