@@ -172,3 +172,18 @@ end
     analysis = processtemplate(MolarVolumeTemplate(), path, output("molar volume results.xlsx"); overwrite=true)
     @test all(isapprox.(value.(analysis.partial_molar_volumes_cm3_mol), V; rtol=0.02))
 end
+
+@testset "Fits that fail are reported instead of written as NaN" begin
+    # curves upward, which Dual Mode can't describe
+    acts = [0.08, 0.18, 0.28, 0.38, 0.48, 0.58]
+    gab(h; cp=35.0, k=0.8, a=5.0) = cp * k * a * h / ((1 - k * h) * (1 - k * h + k * a * h))
+    path = filled_template(IsothermTemplate(), "upturn.xlsx", ["Polymer density (g/cm3)" => 1.3, "Penetrant MW (g/mol)" => 18.015]) do sheet
+        for (i, h) in enumerate(acts) sheet[i + 1, 6], sheet[i + 1, 8] = h, gab(h) end
+    end
+    @test isnothing(processtemplate(IsothermTemplate(), path).dual_mode)
+    @test "Skipped Analyses" in results_sheets(p -> processtemplate(IsothermTemplate(), path, p; overwrite=true), "upturn results.xlsx")
+
+    issues = String[]
+    @test isnothing(SorptionApparatus.TT.attempt(() -> SorptionApparatus.TT.require_finite((; b=NaN), :b), "Dual Mode", issues))
+    @test only(issues) == "Dual Mode: ArgumentError: the model could not describe this isotherm's shape."
+end

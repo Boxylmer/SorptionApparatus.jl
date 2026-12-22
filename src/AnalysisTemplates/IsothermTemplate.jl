@@ -107,10 +107,10 @@ function IsothermSystem(setup::IsothermSetup)
     acts, concs = collect(activities(isotherm; component=1)), collect(concentration(isotherm; component=1))
 
     dual_mode = !wants(:fit_dual_mode) ? nothing : TT.attempt("Dual Mode", issues) do
-        fit_model(DualMode(), dual_mode_isotherm(isotherm); uncertainty_method=:JackKnife)
+        TT.require_finite(fit_model(DualMode(), dual_mode_isotherm(isotherm); uncertainty_method=:JackKnife), :ch, :b, :kd)
     end
     gab = !(wants(:fit_gab) && has_activities(settings)) ? nothing : TT.attempt("GAB", issues) do
-        fit_gab_model(acts, concs; uncertainty_method=:JackKnife)
+        TT.require_finite(fit_gab_model(acts, concs; uncertainty_method=:JackKnife), :cp, :k, :a)
     end
     flory_huggins = !wants(:fit_flory_huggins) ? nothing : TT.attempt("Flory-Huggins", issues) do
         if ismissing(molar_volume) || !has_activities(settings)

@@ -525,7 +525,7 @@ function processtemplate(::VaporSorptionApparatus, template_path::String, result
         
         # dual mode
         dmmodel = TT.attempt("Dual Mode", issues) do
-            fit_model(DualMode(), isotherm; uncertainty_method=:JackKnife)
+            TT.require_finite(fit_model(DualMode(), isotherm; uncertainty_method=:JackKnife), :ch, :b, :kd)
         end
         VSAHelper._write_fit(sheet, 
             [VSAHelper.dual_mode_ch_val, VSAHelper.dual_mode_b_val, VSAHelper.dual_mode_kd_val], 
@@ -539,7 +539,7 @@ function processtemplate(::VaporSorptionApparatus, template_path::String, result
 
         # GAB
         gmmodel = TT.attempt("GAB", issues) do
-            fit_gab_model(system.activities, concentration(isotherm, component=1); uncertainty_method=:JackKnife)
+            TT.require_finite(fit_gab_model(system.activities, concentration(isotherm, component=1); uncertainty_method=:JackKnife), :cp, :k, :a)
         end
         VSAHelper._write_fit(sheet, 
             [VSAHelper.gab_cp_val, VSAHelper.gab_k_val, VSAHelper.gab_a_val], 

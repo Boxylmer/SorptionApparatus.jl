@@ -447,7 +447,7 @@ function processtemplate(::GasSorptionApparatus, template_path::String, results_
 
         # dual mode
         try 
-            dmmodel = fit_dualmode_model(isotherm; uncertainty_method=:JackKnife)
+            dmmodel = TT.require_finite(fit_dualmode_model(isotherm; uncertainty_method=:JackKnife), :ch, :b, :kd)
             sheet[GSAHelper.dual_mode_ch_val], sheet[GSAHelper.dual_mode_ch_err] = dmmodel.ch.val, dmmodel.ch.err
             sheet[GSAHelper.dual_mode_b_val], sheet[GSAHelper.dual_mode_b_err] = dmmodel.b.val, dmmodel.b.err
             sheet[GSAHelper.dual_mode_kd_val], sheet[GSAHelper.dual_mode_kd_err] = dmmodel.kd.val, dmmodel.kd.err

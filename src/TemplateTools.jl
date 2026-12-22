@@ -162,6 +162,14 @@ module TemplateTools
         end
     end
 
+    "Return the fitted model, unless the fit gave parameters that aren't numbers. (For example, Dual Mode with an isotherm that curves upward.)"
+    function require_finite(model, parameters::Symbol...)
+        if !all(p -> isfinite(getproperty(model, p)), parameters)
+            throw(ArgumentError("the model could not describe this isotherm's shape."))
+        end
+        return model
+    end
+
     function write_issues!(workbook, issues)
         if isempty(issues) return end
         sheet = add_sheet!(workbook, "Skipped Analyses")
